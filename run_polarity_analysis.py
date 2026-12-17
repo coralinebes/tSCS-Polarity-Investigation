@@ -19,7 +19,7 @@ Run:
     python tscs_gaf_full_analysis.py --reload              # ignore the parsing cache
 
 Outputs (next to this script, in ./gaf_analysis_output/):
-    figures/*.png   figures/*.mp4 (or .gif)   tables/*.csv   gaf_report.txt   cache_fibers.pkl
+    figures/*.png   tables/*.csv   gaf_report.txt   cache_fibers.pkl
 Conventions: every "log ratio" is cathode/anode  ->  >0 means the ANODE needs LESS current.
 """
 import argparse
@@ -39,10 +39,8 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib import animation
 from matplotlib.colors import to_rgba
 from matplotlib.lines import Line2D
-from matplotlib.patches import Patch
 from sklearn.decomposition import PCA
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
@@ -58,7 +56,7 @@ except ImportError:
 
 warnings.filterwarnings("ignore")
 
-# ============================================================ CONFIG (edit me)
+# ============================================================ CONFIG 
 try:
     HERE = Path(__file__).resolve().parent
 except NameError:
@@ -71,10 +69,8 @@ EXPORT_DARK_SLIDE_VERSION = True    # also export white-ink versions into figure
 CATH, ANO = "Cathode (-)", "Anode (+)"
 COL = {CATH: "#2563eb", ANO: "#dc2626"}
 VENTRAL_ADV_COL = {CATH: "#595959", ANO: "#dc2626"}  # dark gray = cathode, red = anode
-STOPMOTION_FPS = 3
-STOPMOTION_HOLD_END_FRAMES = 4
 LEVELS = [10, 50, 80, 95, 100]        # % of a root's fibres recruited
-POOL_LEVELS = list(range(10, 101, 10))   # % of the depolarisable fibres of a condition recruited (D/V composition plots, 07d / 07e)
+POOL_LEVELS = list(range(10, 101, 10))   # % of the depolarisable fibres of a condition recruited (D/V composition plots)
 DV_COL = {"D": "#595959", "V": "#ED2939"}   # dark gray = dorsal, red = ventral
 CO_RECRUIT_FRAC = 0.5                 # a root counts as "co-recruited" if >= 50% of its fibres fire
 RNG = np.random.default_rng(0)
@@ -88,7 +84,6 @@ CALIBRATION_ANCHORS_MA = {
     ("01", "E1", ANO): 34.0,
     ("01", "E2", CATH): 117.0,
 }
-FOCUS_ELEC = "E1"                     # reference electrode for v2 per-subject/polarity segment breakdown
 
 # Flower layout (x, y) and side.
 ELEC_POS = {"E1": (0, 1), "E2": (0, 0), "E3": (0, -1), "E4": (-1, 0.5), "E5": (-1, -0.5),
@@ -527,133 +522,6 @@ def savefig(fig, name):
     plt.close(fig)
 
 
-def _save_animation(fig, anim, stem_name, fps=STOPMOTION_FPS, dark_mode=False):
-    """Save a stop-motion animation as MP4 (preferred) with automatic GIF fallback."""
-    out_dir = FIG_DARK_DIR if dark_mode else FIG_DIR
-    rel_dir = "figures_dark" if dark_mode else "figures"
-    mp4_path = out_dir / f"{stem_name}.mp4"
-    gif_path = out_dir / f"{stem_name}.gif"
-    try:
-        writer = animation.FFMpegWriter(fps=fps, bitrate=1800)
-        anim.save(mp4_path, writer=writer, dpi=200,
-                  savefig_kwargs={"bbox_inches": "tight", "transparent": (True if dark_mode else TRANSPARENT_BG)})
-        say(f"  saved {rel_dir}/{stem_name}.mp4")
-        plt.close(fig)
-        return
-    except Exception as e:
-        say(f"  MP4 writer unavailable ({e}); falling back to GIF")
-    try:
-        writer = animation.PillowWriter(fps=fps)
-        anim.save(gif_path, writer=writer, dpi=160,
-                  savefig_kwargs={"bbox_inches": "tight", "transparent": (True if dark_mode else TRANSPARENT_BG)})
-        say(f"  saved {rel_dir}/{stem_name}.gif")
-    except Exception as e2:
-        say(f"  stop-motion animation skipped ({e2})")
-    plt.close(fig)
-
-
-def make_ventral_advantage_stopmotion(dvp, levels=POOL_LEVELS):
-    """
-    Create a stop-motion video stepping through recruitment levels for the
-    'Ventral advantage: cathode vs anode' plot (cathode = dark gray, anode = red).
-    """
-    series_by_pol = {}
-    all_x, all_y_lo, all_y_hi = [], [], []
-    for pol in (CATH, ANO):
-        sub_gap = dvp[dvp["pol"] == pol].assign(gap=lambda d: (d["pop_V"] - d["pop_D"]) * 100)
-        if sub_gap.empty:
-            continue
-        grp = sub_gap.groupby("level")["gap"]
-        xs = np.array(grp.mean().index, dtype=float)
-        ys = np.array(grp.mean().values, dtype=float)
-        errs = np.array(grp.sem().fillna(0).values, dtype=float)
-        series_by_pol[pol] = (xs, ys, errs)
-        all_x.extend(xs)
-        all_y_lo.extend(ys - errs)
-        all_y_hi.extend(ys + errs)
-
-    if not series_by_pol:
-        return
-
-    x_min, x_max = min(all_x) - 3.0, max(all_x) + 3.0
-    pad = max(0.12 * (max(all_y_hi) - min(all_y_lo)), 2.0)
-    y_min, y_max = min(all_y_lo) - pad, max(all_y_hi) + pad
-
-    n_steps = len(max((v[0] for v in series_by_pol.values()), key=len))
-    frame_indices = list(range(n_steps)) + [n_steps - 1] * STOPMOTION_HOLD_END_FRAMES
-
-    def _build_one(dark_mode=False):
-        fig, ax = plt.subplots(figsize=(6.8, 5.4))
-        fig.patch.set_alpha(0.0)
-        ax.set_facecolor("none")
-
-        markers = {CATH: "o", ANO: "s"}
-        linestyles = {CATH: "-", ANO: "--"}
-        lines = {}
-        err_collections = {}
-        for pol, (xs, ys, errs) in series_by_pol.items():
-            c_pol = VENTRAL_ADV_COL[pol]
-            ln, = ax.plot([], [], color=c_pol, ls=linestyles[pol], marker=markers[pol],
-                          ms=6, lw=2.3, label=pol, zorder=4)
-            ln._keep_color = True
-            lines[pol] = ln
-            err_collections[pol] = []
-
-        ax.axhline(0, color="#6b7280", ls=":", lw=1.1, zorder=1)
-        ax.set_xlim(x_min, x_max)
-        ax.set_ylim(y_min, y_max)
-        ax.set_xticks(levels)
-        ax.set_xticklabels([f"{int(p)}%" for p in levels], fontsize=8.5)
-        ax.set_xlabel("% of all depolarisable fibres recruited")
-        ax.set_ylabel("ventral minus dorsal, % of type recruited  (>0: ventral ahead)")
-        title_obj = ax.set_title("Ventral advantage: cathode vs anode (0% recruited)", fontsize=11)
-        badge_obj = ax.text(
-            0.03, 0.96, "", transform=ax.transAxes, ha="left", va="top",
-            fontsize=9, fontweight="bold",
-            bbox=dict(boxstyle="round,pad=0.25", facecolor="#f8fafc", edgecolor="#cbd5e1", alpha=0.9),
-        )
-        leg = ax.legend(fontsize=8.5, loc="lower right")
-        for txt in leg.get_texts():
-            txt._keep_color = True
-
-        if dark_mode:
-            _style_fig_for_dark(fig, tight=False)
-            badge_obj.set_color("white")
-            badge_obj.get_bbox_patch().set_facecolor("#1e293b")
-            badge_obj.get_bbox_patch().set_edgecolor("white")
-
-        def _update(f_idx):
-            k = frame_indices[f_idx] + 1
-            for ec_list in err_collections.values():
-                while ec_list:
-                    art = ec_list.pop()
-                    try:
-                        art.remove()
-                    except Exception:
-                        pass
-            cur_pct = 0
-            for pol, (xs, ys, errs) in series_by_pol.items():
-                c_pol = VENTRAL_ADV_COL[pol]
-                xp, yp, ep = xs[:k], ys[:k], errs[:k]
-                lines[pol].set_data(xp, yp)
-                cur_pct = int(round(xp[-1]))
-                eb = ax.errorbar(xp, yp, yerr=ep, fmt="none", ecolor=c_pol, elinewidth=1.4,
-                                 capsize=3, zorder=3)
-                for c_art in ([eb[0]] + list(eb[1]) + list(eb[2])):
-                    c_art._keep_color = True
-                    err_collections[pol].append(c_art)
-            title_obj.set_text(f"Ventral advantage: cathode vs anode  —  stop motion ({cur_pct}%)")
-            badge_obj.set_text(f"Frame {f_idx + 1}/{len(frame_indices)}  |  Recruited: {cur_pct}%")
-            return list(lines.values()) + [title_obj, badge_obj]
-
-        anim = animation.FuncAnimation(fig, _update, frames=len(frame_indices), interval=1000 // STOPMOTION_FPS, blit=False)
-        _save_animation(fig, anim, "07e_ventral_advantage_stopmotion", fps=STOPMOTION_FPS, dark_mode=dark_mode)
-
-    _build_one(dark_mode=False)
-    if EXPORT_DARK_SLIDE_VERSION:
-        _build_one(dark_mode=True)
-
-
 def paired_lines(ax, pc, ylabel, title, logy=False, scale_ma=False):
     tf = thr_scale if scale_ma else (lambda x: x)
     for (s, e), r in pc.iterrows():
@@ -782,38 +650,12 @@ def run(base, workers, reload, no_mixed):
     ax[0, 1].set(xlabel="log2(thr_C / thr_A) per fibre  (>0 anode better)", ylabel="# fibres",
                  title="Fibre-level polarity preference")
     ax[0, 1].legend()
-    nrp = roots.groupby(["sub", "pol", "DV"])["frac_recruitable"].mean().unstack(["pol", "DV"])
-    nrp.plot(kind="bar", ax=ax[1, 0], edgecolor="k", linewidth=0.3, legend=True)
-    ax[1, 0].set(ylabel="fraction of fibres depolarisable", title="Recruitable fibres (peak > 0)")
-    ax[1, 0].legend(fontsize=7)
+    ax[1, 0].axis("off")
     ax[1, 1].hist([fib["row_of_max"], fib["row_of_min"]], bins=np.arange(-1.5, max(fib["af_rows"].max(), 2) + 1),
                   label=["row of max", "row of min"], color=["#2563eb", "#dc2626"])
     ax[1, 1].set(xlabel="AF row index", ylabel="# fibres", title="Which AF row holds the extreme value")
     ax[1, 1].legend()
     savefig(fig, "00_qc_diagnostics.png")
-
-    # ---- AF examples ---------------------------------------------------------------------
-    try:
-        jobs = discover(base)
-        d = read_gaf_csv(jobs[0][0])
-        idx = sorted({0, len(d) // 3, 2 * len(d) // 3, len(d) - 1})[:3]
-        fig, ax = plt.subplots(1, len(idx), figsize=(5 * len(idx), 3.6), squeeze=False)
-        for a, i in zip(ax[0], idx):
-            s = d["AF"].iat[i]
-            arr = np.fromstring(s.translate(BR), sep=" ")
-            n = max(s.count("]") - 1, 1)
-            A = arr.reshape(n, -1)
-            v = np.abs(A).max()
-            im = a.imshow(A, aspect="auto", cmap="RdBu_r", vmin=-v, vmax=v)
-            a.set_title(d["Axon"].iat[i].split(" [")[0], fontsize=9)
-            a.set_xlabel("AF column (compartment?)")
-            a.set_ylabel("AF row")
-            a.grid(False)
-            plt.colorbar(im, ax=a, fraction=0.046)
-        fig.suptitle(f"Raw AF matrices ({jobs[0][1]} {jobs[0][2]}) - check what rows/columns represent", fontsize=10)
-        savefig(fig, "01_af_examples.png")
-    except Exception as e:
-        say("  AF example figure skipped:", e)
 
     # ---- A. fibre-level polarity preference, D vs V, subjects, electrodes -------------------
     say("\n" + "=" * 78 + "\nA. FIBRE / ROOT-LEVEL POLARITY PREFERENCE  (log2 thr_C/thr_A)\n" + "=" * 78)
@@ -860,7 +702,7 @@ def run(base, workers, reload, no_mixed):
     ax[1].set_xticklabels(ELECS)
     ax[1].set_title("By electrode (all subjects pooled)")
     ax[1].set_ylabel("log2(thr_C / thr_A)")
-    savefig(fig, "02_fibre_polarity_preference.png")
+    savefig(fig, "01_fibre_polarity_preference.png")
 
     # D vs V difference in polarity preference, unit = (sub, elec)
     rpm = rp.dropna(subset=["lr80"])
@@ -1021,40 +863,7 @@ def run(base, workers, reload, no_mixed):
         ncol=4,
     )
     fig.suptitle("Recruitment curves: dorsal (gray) vs ventral (red), cathode (solid) vs anode (dashed)", fontsize=11)
-    savefig(fig, "03_recruitment_curves_grid.png")
-
-    # thresholds by polarity
-    fig, ax = plt.subplots(1, 3, figsize=(16, 4.8))
-    paired_lines(ax[0], pcs[80], f"{thr_unit_label('thr')} @80% of first root (log)", "Paired thresholds", logy=True, scale_ma=True)
-    legend_subs(ax[0])
-    for i, q in enumerate(LEVELS):
-        v = np.exp(np.log(pcs[q][CATH] / pcs[q][ANO]).replace([np.inf, -np.inf], np.nan).dropna())
-        for s in SUBS:
-            gv = v[v.index.get_level_values("sub") == s]
-            ax[1].scatter(np.full(len(gv), i) + RNG.uniform(-0.15, 0.15, len(gv)), gv.values, color=SUB_COL[s],
-                          marker=SUB_MARK[s], s=40, edgecolors="k", linewidths=0.4, alpha=0.85)
-        if len(v):
-            ax[1].plot([i - 0.25, i + 0.25], [np.exp(np.log(v).mean())] * 2, "k-", lw=3)
-    ax[1].axhline(1, color="#6b7280", ls="--")
-    ax[1].set_yscale("log")
-    ax[1].set_xticks(range(len(LEVELS)))
-    ax[1].set_xticklabels([f"{q}%" for q in LEVELS])
-    ax[1].set_xlabel("% of first root's fibres recruited")
-    ax[1].set_ylabel("cathodic / anodic threshold")
-    ax[1].set_title("Polarity effect vs recruitment level")
-    r80 = np.exp(lr80)
-    for k, s in enumerate(SUBS):
-        gv = r80[r80.index.get_level_values("sub") == s]
-        ax[2].scatter([ELECS.index(e) + (k - (len(SUBS) - 1) / 2) * 0.2 for e in gv.index.get_level_values("elec")],
-                      gv.values, color=SUB_COL[s], marker=SUB_MARK[s], s=50, edgecolors="k", linewidths=0.4)
-    ax[2].axhline(1, color="#6b7280", ls="--")
-    ax[2].axhline(np.exp(lr80.mean()), color="k")
-    ax[2].set_yscale("log")
-    ax[2].set_xticks(range(len(ELECS)))
-    ax[2].set_xticklabels(ELECS)
-    ax[2].set_ylabel("cathodic / anodic thr80")
-    ax[2].set_title("By electrode")
-    savefig(fig, "04_threshold_by_polarity.png")
+    savefig(fig, "02_recruitment_curves_grid.png")
 
     # polarity preference maps (root x electrode)
     fig, axes = plt.subplots(1, len(SUBS), figsize=(5.2 * len(SUBS), max(5, 0.25 * len(ROOTS))), squeeze=False)
@@ -1066,7 +875,7 @@ def run(base, workers, reload, no_mixed):
         im = heat(a, M, f"Sub {s}", "RdBu_r", -vm, vm, dv_ticks=True)
     fig.suptitle("Polarity preference per root & electrode: log2(thr_C80 / thr_A80)  "
                  "(red >0: ANODE needs less current; blue: cathode better; label colour: dark gray D / red V)", fontsize=10)
-    savefig(fig, "05_polarity_preference_maps.png")
+    savefig(fig, "03_polarity_preference_maps.png")
 
     # threshold maps
     fig, axes = plt.subplots(2, len(SUBS), figsize=(5.2 * len(SUBS), 2 * max(4, 0.2 * len(ROOTS))), squeeze=False)
@@ -1080,7 +889,7 @@ def run(base, workers, reload, no_mixed):
             M = M.reindex(index=[r for r in ROOTS if r in M.index], columns=ELECS)
             heat(axes[i, j], M, f"Sub {s} - {pol}", "magma_r", 0, vmax, "log2(thr80 / best in subject)", dv_ticks=True)
     fig.suptitle("Where is the threshold lowest? (dark = low threshold; common scale across polarities within a subject)")
-    savefig(fig, "06_threshold_maps.png")
+    savefig(fig, "04_threshold_maps.png")
 
     # D/V figure
     fig, ax = plt.subplots(2, 4, figsize=(20, 9))
@@ -1125,9 +934,9 @@ def run(base, workers, reload, no_mixed):
     ax[1, 2].set_ylabel("# conditions")
     ax[1, 2].legend(fontsize=8)
     ax[1, 3].axis("off")
-    savefig(fig, "07_dorsal_ventral.png")
+    savefig(fig, "05_dorsal_ventral.png")
 
-    # ---- 07d / 07e: which fibre TYPE (dorsal gray / ventral red) is recruited first, at 10, 20 ... 100 % -------------
+    # ---- 06 / 07: which fibre TYPE (dorsal gray / ventral red) is recruited first, at 10, 20 ... 100 % -------------
     say("\n--- D vs V composition of the recruited fibre pool (levels = % of the condition's depolarisable fibres) ---")
     dvp = dv_pool_table(fl)
     if len(dvp):
@@ -1141,7 +950,7 @@ def run(base, workers, reload, no_mixed):
                 say(f"  {pol}: ventral share of recruited fibres  @10% = {mean_.loc[(pol, 10), 'v_share']*100:.0f}% | "
                     f"@50% = {mean_.loc[(pol, 50), 'v_share']*100:.0f}% | @100% (whole pool) = {mean_.loc[(pol, 100), 'v_share']*100:.0f}%")
 
-        # 07d: stacked bars = composition of the recruited pool at each level
+        # 06: stacked bars = composition of the recruited pool at each level
         fig, axs = plt.subplots(1, 2, figsize=(15, 5.4), sharey=True)
         for a, pol in zip(axs, pols):
             if pol not in mean_.index.get_level_values(0):
@@ -1165,9 +974,9 @@ def run(base, workers, reload, no_mixed):
         axs[0].legend(loc="lower left", fontsize=8.5)
         fig.suptitle("Dorsal vs ventral composition of the recruited fibres as recruitment grows "
                      f"(mean over {dvp[['sub', 'elec']].drop_duplicates().shape[0]} sub x elec; bars = SEM)", fontsize=11)
-        savefig(fig, "07d_dv_composition_by_recruitment_level.png")
+        savefig(fig, "06_dv_composition_by_recruitment_level.png")
 
-        # 07e: recruitment curve of each fibre TYPE + V-minus-D gap, cathode (dark gray) vs anode (red)
+        # 07: recruitment curve of each fibre TYPE + V-minus-D gap, cathode (dark gray) vs anode (red)
         fig, axs = plt.subplots(1, 3, figsize=(18, 5.4))
         for a, pol in zip(axs[:2], pols):
             if pol not in mean_.index.get_level_values(0):
@@ -1202,151 +1011,7 @@ def run(base, workers, reload, no_mixed):
         axs[2].set_title("Ventral advantage: cathode vs anode")
         axs[2].legend(fontsize=8.5)
         fig.suptitle("Which fibre type is recruited first? (dark gray = dorsal, red = ventral)", fontsize=11)
-        savefig(fig, "07e_dv_type_recruitment_curves.png")
-
-        # Stop-motion evolution video of "Ventral advantage: cathode vs anode"
-        make_ventral_advantage_stopmotion(dvp, levels=POOL_LEVELS)
-
-    # D/V figure v2: per-subject first-root segments + proportional subject x polarity share on FOCUS_ELEC
-    fig2, ax2 = plt.subplots(2, 2, figsize=(15, 9))
-    sub_seg = cond.groupby(["sub", "first_seg"]).size().unstack(fill_value=0).reindex(index=SUBS, columns=SEGS, fill_value=0)
-    x_seg = np.arange(len(SEGS))
-    w_s = 0.8 / max(len(SUBS), 1)
-    for idx_s, s in enumerate(SUBS):
-        ax2[0, 0].bar(x_seg + (idx_s - (len(SUBS) - 1) / 2) * w_s, sub_seg.loc[s].values, width=w_s * 0.92,
-                      color=SUB_COL[s], edgecolor="k", linewidth=0.35, label=f"Sub {s}")
-    ax2[0, 0].set_xticks(x_seg)
-    ax2[0, 0].set_xticklabels(SEGS)
-    ax2[0, 0].set_ylabel("# conditions")
-    ax2[0, 0].set_title("First-root segment per participant (all electrodes)")
-    ax2[0, 0].legend(fontsize=8)
-
-    fe_cond = cond[cond["elec"] == FOCUS_ELEC]
-    pairs_sp = [(s, pol) for s in SUBS for pol in (CATH, ANO)]
-    sp_cnt = pd.DataFrame(0.0, index=SEGS, columns=[f"{s}_{'C' if pol == CATH else 'A'}" for s, pol in pairs_sp])
-    for _, row_c in fe_cond.iterrows():
-        col_key = f"{row_c['sub']}_{'C' if row_c['pol'] == CATH else 'A'}"
-        if row_c["first_seg"] in sp_cnt.index and col_key in sp_cnt.columns:
-            sp_cnt.loc[row_c["first_seg"], col_key] += 1.0
-    totals = sp_cnt.sum(axis=1)
-    prop_sp = sp_cnt.div(totals.replace(0, np.nan), axis=0).fillna(0.0)
-    bottom_p = np.zeros(len(SEGS))
-    for s, pol in pairs_sp:
-        ck = f"{s}_{'C' if pol == CATH else 'A'}"
-        vals = prop_sp[ck].values
-        hatch = "//" if pol == ANO else None
-        ax2[0, 1].bar(x_seg, vals, bottom=bottom_p, width=0.58, color=SUB_COL[s],
-                      edgecolor="k", linewidth=0.5, hatch=hatch, alpha=0.9)
-        bottom_p += vals
-    for xi, tot in enumerate(totals.values):
-        if tot > 0:
-            ax2[0, 1].text(xi, 1.02, f"n={int(tot)}", ha="center", va="bottom", fontsize=7.5)
-    ax2[0, 1].set_xticks(x_seg)
-    ax2[0, 1].set_xticklabels(SEGS)
-    ax2[0, 1].set_ylim(0, 1.15)
-    ax2[0, 1].set_ylabel("proportional share of segment conditions")
-    ax2[0, 1].set_title(f"{FOCUS_ELEC} first-root segment: proportional share by Sub & Polarity (plain=Cathode, //=Anode)")
-    handles_sp = [Patch(facecolor=SUB_COL[s], edgecolor="k", label=f"Sub {s}") for s in SUBS] + [
-        Patch(facecolor="#d1d5db", edgecolor="k", hatch=None, label=CATH),
-        Patch(facecolor="#d1d5db", edgecolor="k", hatch="//", label=ANO),
-    ]
-    ax2[0, 1].legend(handles=handles_sp, fontsize=7, ncol=2)
-
-    fe_sp_pol = fe_cond.groupby(["sub", "pol", "first_seg"]).size().unstack(fill_value=0).reindex(columns=SEGS, fill_value=0)
-    x_sp = np.arange(len(SUBS) * 2)
-    sp_labels = [f"{s}\n{'C' if pol == CATH else 'A'}" for s in SUBS for pol in (CATH, ANO)]
-    bot_sp = np.zeros(len(x_sp))
-    seg_cmap = plt.cm.tab20(np.linspace(0, 0.9, max(len(SEGS), 1)))
-    for sg_i, sg in enumerate(SEGS):
-        sg_vals = []
-        for s in SUBS:
-            for pol in (CATH, ANO):
-                sg_vals.append(fe_sp_pol.loc[(s, pol), sg] if (s, pol) in fe_sp_pol.index else 0)
-        sg_arr = np.array(sg_vals, float)
-        ax2[1, 0].bar(x_sp, sg_arr, bottom=bot_sp, width=0.6, color=seg_cmap[sg_i], edgecolor="k", linewidth=0.35, label=sg)
-        bot_sp += sg_arr
-    ax2[1, 0].set_xticks(x_sp)
-    ax2[1, 0].set_xticklabels(sp_labels, fontsize=7.5)
-    ax2[1, 0].set_ylabel("# first-root occurrences")
-    ax2[1, 0].set_title(f"{FOCUS_ELEC} segment breakdown per participant & polarity")
-    ax2[1, 0].legend(fontsize=7, ncol=3)
-
-    all_sp_cnt = pd.DataFrame(0.0, index=SEGS, columns=[f"{s}_{'C' if pol == CATH else 'A'}" for s, pol in pairs_sp])
-    for _, row_c in cond.iterrows():
-        col_key = f"{row_c['sub']}_{'C' if row_c['pol'] == CATH else 'A'}"
-        if row_c["first_seg"] in all_sp_cnt.index and col_key in all_sp_cnt.columns:
-            all_sp_cnt.loc[row_c["first_seg"], col_key] += 1.0
-    all_tot = all_sp_cnt.sum(axis=1)
-    all_prop = all_sp_cnt.div(all_tot.replace(0, np.nan), axis=0).fillna(0.0)
-    bot_all = np.zeros(len(SEGS))
-    for s, pol in pairs_sp:
-        ck = f"{s}_{'C' if pol == CATH else 'A'}"
-        vals = all_prop[ck].values
-        ax2[1, 1].bar(x_seg, vals, bottom=bot_all, width=0.58, color=SUB_COL[s],
-                      edgecolor="k", linewidth=0.5, hatch="//" if pol == ANO else None, alpha=0.9)
-        bot_all += vals
-    for xi, tot in enumerate(all_tot.values):
-        if tot > 0:
-            ax2[1, 1].text(xi, 1.02, f"n={int(tot)}", ha="center", va="bottom", fontsize=7.5)
-    ax2[1, 1].set_xticks(x_seg)
-    ax2[1, 1].set_xticklabels(SEGS)
-    ax2[1, 1].set_ylim(0, 1.15)
-    ax2[1, 1].set_ylabel("proportional share of segment conditions")
-    ax2[1, 1].set_title("All electrodes: proportional share by Sub & Polarity (plain=Cathode, //=Anode)")
-    savefig(fig2, "07_dorsal_ventral_v2.png")
-
-    # 07b: literal "Segment of the first root recruited" plot for each individual electrode on one panel
-    n_el = len(ELECS)
-    ncols_7b = min(4, max(n_el, 1))
-    nrows_7b = int(np.ceil(n_el / ncols_7b))
-    fig_7b, axes_7b = plt.subplots(nrows_7b, ncols_7b, figsize=(4.2 * ncols_7b, 3.6 * nrows_7b), squeeze=False)
-    for idx_e, el in enumerate(ELECS):
-        ax_e = axes_7b[idx_e // ncols_7b, idx_e % ncols_7b]
-        fr_e = cond[cond["elec"] == el].groupby(["pol", "first_seg"]).size().unstack(fill_value=0).reindex(
-            index=[CATH, ANO], columns=SEGS, fill_value=0)
-        for k, pol in enumerate((CATH, ANO)):
-            ax_e.bar(np.arange(len(SEGS)) + (k - 0.5) * 0.38, fr_e.loc[pol].values, width=0.36,
-                     color=COL[pol], edgecolor="k", linewidth=0.3, label=pol)
-        ax_e.set_xticks(range(len(SEGS)))
-        ax_e.set_xticklabels(SEGS, fontsize=8)
-        ax_e.set_title(f"{el}", fontsize=9.5)
-        if idx_e % ncols_7b == 0:
-            ax_e.set_ylabel("# conditions")
-        if idx_e == 0:
-            ax_e.legend(fontsize=7.5)
-    for idx_e in range(n_el, nrows_7b * ncols_7b):
-        axes_7b[idx_e // ncols_7b, idx_e % ncols_7b].axis("off")
-    fig_7b.suptitle("Segment of the first root recruited — per electrode", fontsize=11)
-    savefig(fig_7b, "07b_segment_first_root_per_electrode.png")
-
-    # 07c: literal "Segment of the first root recruited" plot, with each bar divided per subject
-    fig_7c, ax_7c = plt.subplots(figsize=(9, 4.8))
-    fr_sub = cond.groupby(["pol", "first_seg", "sub"]).size().unstack(fill_value=0)
-    for k, pol in enumerate((CATH, ANO)):
-        x_pos = np.arange(len(SEGS)) + (k - 0.5) * 0.38
-        bot_s = np.zeros(len(SEGS))
-        for s in SUBS:
-            vals_s = []
-            for sg in SEGS:
-                if (pol, sg) in fr_sub.index and s in fr_sub.columns:
-                    vals_s.append(fr_sub.loc[(pol, sg), s])
-                else:
-                    vals_s.append(0)
-            arr_s = np.array(vals_s, float)
-            hatch = "//" if pol == ANO else None
-            ax_7c.bar(x_pos, arr_s, bottom=bot_s, width=0.36, color=SUB_COL[s],
-                    edgecolor="k", linewidth=0.4, hatch=hatch)
-            bot_s += arr_s
-    ax_7c.set_xticks(range(len(SEGS)))
-    ax_7c.set_xticklabels(SEGS)
-    ax_7c.set_ylabel("# conditions")
-    ax_7c.set_title("Segment of the first root recruited (divided per subject; plain=Cathode, //=Anode)")
-    handles_7c = [Patch(facecolor=SUB_COL[s], edgecolor="k", label=f"Sub {s}") for s in SUBS] + [
-        Patch(facecolor="#d1d5db", edgecolor="k", hatch=None, label=CATH),
-        Patch(facecolor="#d1d5db", edgecolor="k", hatch="//", label=ANO),
-    ]
-    ax_7c.legend(handles=handles_7c, fontsize=8, ncol=2)
-    savefig(fig_7c, "07c_segment_first_root_by_subject.png")
+        savefig(fig, "07_dv_type_recruitment_curves.png")
 
     # segmental profile (y axis flipped upside down as requested)
     rt = roots[np.isfinite(roots["thr80"])].copy()
@@ -1379,66 +1044,6 @@ def run(base, workers, reload, no_mixed):
     if kwp:
         say(f"\nKruskal-Wallis of root polarity preference across segments: H = {kwp.statistic:.1f}, p = {fp(kwp.pvalue)}")
     savefig(fig, "08_segmental_profile.png")
-
-    # lateralisation
-    fig, ax = plt.subplots(1, 2, figsize=(12, 4.5))
-    for pol, off in ((CATH, -0.15), (ANO, 0.15)):
-        for s in SUBS:
-            q = cond[(cond["pol"] == pol) & (cond["sub"] == s)]
-            ax[0].scatter([ELECS.index(e) + off for e in q["elec"]], q["LI_ln_R_over_L"], color=COL[pol],
-                          marker=SUB_MARK[s], s=40, edgecolors="k", linewidths=0.4, alpha=0.85)
-    ax[0].axhline(0, color="k", ls="--")
-    ax[0].set_xticks(range(len(ELECS)))
-    ax[0].set_xticklabels(ELECS)
-    ax[0].set_ylabel("ln(thr best R root / thr best L root)  (>0 left easier)")
-    ax[0].set_title("Laterality of recruitment (blue cathode, red anode)")
-    if len(ips):
-        ip = ips.groupby("pol")["first_is_ipsi"].agg(["mean", "count"]).reindex([CATH, ANO])
-        ax[1].bar([0, 1], ip["mean"], color=[COL[CATH], COL[ANO]], edgecolor="k")
-        for k, (m_, n_) in enumerate(zip(ip["mean"], ip["count"])):
-            ax[1].text(k, m_ + 0.02, f"n={n_}", ha="center")
-        ax[1].axhline(0.5, color="k", ls="--")
-        ax[1].set_xticks([0, 1])
-        ax[1].set_xticklabels([CATH, ANO])
-        ax[1].set_ylim(0, 1.1)
-        ax[1].set_title("First root ipsilateral to lateral electrodes (E4-E7)")
-    savefig(fig, "09_lateralisation.png")
-
-    # flower maps
-    fig, axes = plt.subplots(3, len(SUBS), figsize=(4.6 * len(SUBS), 11), squeeze=False)
-    for j, s in enumerate(SUBS):
-        cs = cond[cond["sub"] == s]
-        base_ = cs["thr_min80"].min()
-        for i, (title, fn, cmap, vmin, vmax) in enumerate([
-                ("cathode thr80", lambda e: cs[(cs["elec"] == e) & (cs["pol"] == CATH)], "magma_r", 0, None),
-                ("anode thr80", lambda e: cs[(cs["elec"] == e) & (cs["pol"] == ANO)], "magma_r", 0, None),
-                ("log2(thr_C/thr_A)", None, "RdBu_r", None, None)]):
-            a = axes[i, j]
-            xs, ys, vs, labs = [], [], [], []
-            for e in ELECS:
-                x, y = ELEC_POS.get(e, (0, 0))
-                if fn is not None:
-                    r_ = fn(e)
-                    v = np.log2(r_["thr_min80"].iat[0] / base_) if len(r_) else np.nan
-                    lab = r_["first_root"].iat[0] if len(r_) else ""
-                else:
-                    rc, ra = cs[(cs["elec"] == e) & (cs["pol"] == CATH)], cs[(cs["elec"] == e) & (cs["pol"] == ANO)]
-                    v = np.log2(rc["thr_min80"].iat[0] / ra["thr_min80"].iat[0]) if len(rc) and len(ra) else np.nan
-                    lab = ""
-                xs.append(x); ys.append(y); vs.append(v); labs.append(f"{e}\n{lab}\n{v:+.1f}" if np.isfinite(v) else e)
-            vv = np.array(vs, float)
-            lim = np.nanmax(np.abs(vv)) if cmap == "RdBu_r" and np.isfinite(vv).any() else None
-            sc = a.scatter(xs, ys, c=vv, s=2600, cmap=cmap, vmin=-lim if lim else vmin, vmax=lim if lim else None,
-                           edgecolors="k")
-            for x, y, t in zip(xs, ys, labs):
-                a.text(x, y, t, ha="center", va="center", fontsize=7)
-            a.set_xlim(-1.7, 1.7)
-            a.set_ylim(-1.7, 1.7)
-            a.set_aspect("equal")
-            a.axis("off")
-            a.set_title(f"Sub {s}: {title}", fontsize=9)
-    fig.suptitle("Flower montage: text = electrode / first root / value (edit ELEC_POS if the layout differs)", fontsize=10)
-    savefig(fig, "10_flower_maps.png")
 
     # flower maps v2: Cathode vs Anode thr80 heatmaps on shared color scale + colorbar
     fig_f2, axes_f2 = plt.subplots(2, len(SUBS), figsize=(5.0 * len(SUBS), 8.2), squeeze=False)
@@ -1483,9 +1088,9 @@ def run(base, workers, reload, no_mixed):
         cbar_ax = fig_f2.add_axes([0.92, 0.14, 0.018, 0.72])
         fig_f2.colorbar(last_sc, cax=cbar_ax, label="log2(thr80 / global min thr80)")
     fig_f2.suptitle("Flower montage v2: Cathode vs Anode thr80 (shared color scale across subjects & polarities)", fontsize=10.5)
-    fig_f2.savefig(FIG_DIR / "10_flower_maps_v2.png", dpi=200, bbox_inches="tight", transparent=TRANSPARENT_BG)
-    say("  saved figures/10_flower_maps_v2.png")
-    _save_dark_variant(fig_f2, "10_flower_maps_v2.png", tight=False)
+    fig_f2.savefig(FIG_DIR / "09_flower_maps_v2.png", dpi=200, bbox_inches="tight", transparent=TRANSPARENT_BG)
+    say("  saved figures/09_flower_maps_v2.png")
+    _save_dark_variant(fig_f2, "09_flower_maps_v2.png", tight=False)
     plt.close(fig_f2)
 
     # flower maps v3: direct min threshold (thr_min80, in mA if calibrated) with shared colorbar
@@ -1580,83 +1185,16 @@ def run(base, workers, reload, no_mixed):
     fig_f4.colorbar(sm_f4, cax=cbar_ax4, label=thr_unit_label("min thr80"))
     fig_f4.legend(
         handles=[
-            Patch(facecolor="#d1d5db", edgecolor="#d1d5db", linestyle="-", linewidth=0.9, label="Dorsal first (D): solid fill"),
-            Patch(facecolor="#d1d5db", edgecolor="#d1d5db", linestyle="--", linewidth=1.3, hatch="///", label="Ventral first (V): hatched & dashed"),
+            matplotlib.patches.Patch(facecolor="#d1d5db", edgecolor="#d1d5db", linestyle="-", linewidth=0.9, label="Dorsal first (D): solid fill"),
+            matplotlib.patches.Patch(facecolor="#d1d5db", edgecolor="#d1d5db", linestyle="--", linewidth=1.3, hatch="///", label="Ventral first (V): hatched & dashed"),
         ],
         loc="lower center", ncol=2, frameon=True, facecolor="white", fontsize=8.5, bbox_to_anchor=(0.48, 0.02)
     )
     fig_f4.suptitle(f"Flower montage v4: min thr80 ({thr_unit_label('scale')}, solid = Dorsal D, hatched/dashed = Ventral V)", fontsize=10.5)
-    fig_f4.savefig(FIG_DIR / "10_flower_maps_v4.png", dpi=200, bbox_inches="tight", transparent=TRANSPARENT_BG)
-    say("  saved figures/10_flower_maps_v4.png")
-    _save_dark_variant(fig_f4, "10_flower_maps_v4.png", tight=False)
+    fig_f4.savefig(FIG_DIR / "11_flower_maps_v4.png", dpi=200, bbox_inches="tight", transparent=TRANSPARENT_BG)
+    say("  saved figures/11_flower_maps_v4.png")
+    _save_dark_variant(fig_f4, "11_flower_maps_v4.png", tight=False)
     plt.close(fig_f4)
-
-    # variability figure
-    fig, ax = plt.subplots(2, 2, figsize=(13, 9))
-    if eta is not None:
-        eta.plot(kind="barh", ax=ax[0, 0], color="#475569", edgecolor="k")
-        ax[0, 0].set_xlabel("% of total variance in root polarity preference")
-        ax[0, 0].tick_params(axis="y", labelsize=7)
-    ax[0, 0].set_title("Variance decomposition (intra: root/segment/electrode; inter: subject)")
-    labs, vals = [], []
-    for k, dct in mc.items():
-        for pr, v in dct.items():
-            labs.append(f"{k}\nsub{pr}")
-            vals.append(v)
-    ax[0, 1].bar(range(len(vals)), vals, color="#0d9488", edgecolor="k")
-    ax[0, 1].set_xticks(range(len(vals)))
-    ax[0, 1].set_xticklabels(labs, rotation=70, fontsize=6, ha="right")
-    ax[0, 1].axhline(0, color="k")
-    ax[0, 1].set_ylabel("Spearman rho between subjects")
-    ax[0, 1].set_title("Are maps conserved across subjects?")
-    ax[1, 0].bar(range(len(iccs)), list(iccs.values()), color="#7c3aed", edgecolor="k")
-    ax[1, 0].set_xticks(range(len(iccs)))
-    ax[1, 0].set_xticklabels(list(iccs.keys()), rotation=30, fontsize=7, ha="right")
-    ax[1, 0].set_ylabel("ICC(1) by subject")
-    ax[1, 0].set_title("Between-subject share of variance")
-    for i, s in enumerate(SUBS):
-        for k, q in enumerate(LEVELS):
-            v = np.log(pcs[q][CATH] / pcs[q][ANO]).replace([np.inf, -np.inf], np.nan).dropna()
-            v = v[v.index.get_level_values("sub") == s]
-            if len(v) > 1:
-                m_, (lo_, hi_) = v.mean(), boot_ci(v.values)
-                ax[1, 1].errorbar(k + (i - (len(SUBS) - 1) / 2) * 0.15, np.exp(m_), yerr=[[np.exp(m_) - np.exp(lo_)], [np.exp(hi_) - np.exp(m_)]],
-                                  fmt=SUB_MARK[s], color=SUB_COL[s], capsize=3, ms=7, mec="k")
-    ax[1, 1].axhline(1, color="#6b7280", ls="--")
-    ax[1, 1].set_yscale("log")
-    ax[1, 1].set_xticks(range(len(LEVELS)))
-    ax[1, 1].set_xticklabels([f"{q}%" for q in LEVELS])
-    ax[1, 1].set_ylabel("cathodic / anodic thr (mean, 95% CI over electrodes)")
-    ax[1, 1].set_title("Polarity effect per subject")
-    legend_subs(ax[1, 1])
-    savefig(fig, "11_variability.png")
-
-    # diameter check
-    if fib["diam"].notna().any():
-        fig, ax = plt.subplots(1, 3, figsize=(16, 4.5))
-        sm_ = fib.sample(min(len(fib), 15000), random_state=1)
-        ax[0].scatter(sm_["diam"], sm_["peak_C"], s=3, alpha=0.25, color=COL[CATH])
-        ax[0].scatter(sm_["diam"], sm_["peak_A"], s=3, alpha=0.25, color=COL[ANO])
-        ax[0].set(xlabel="fibre diameter (um)", ylabel="depolarising peak AF", yscale="log",
-                  title="Peak AF vs diameter (blue cathode, red anode)")
-        ok = sm_.dropna(subset=["lr_thr", "diam"])
-        for dv, c in (("D", "#595959"), ("V", "#ED2939")):
-            q = ok[ok["DV"] == dv]
-            ax[1].scatter(q["diam"], q["lr_thr"], s=3, alpha=0.25, color=c, label=dv)
-        rho = stats.spearmanr(ok["diam"], ok["lr_thr"])[0] if len(ok) > 5 else np.nan
-        ax[1].set(xlabel="diameter (um)", ylabel="log2(thr_C / thr_A)", title=f"Polarity preference vs diameter (rho = {rho:+.2f})")
-        ax[1].axhline(0, color="k", ls="--")
-        ax[1].legend()
-        dd = roots.dropna(subset=["diam_med"])
-        ax[2].hist([dd.loc[dd["DV"] == "D", "diam_med"], dd.loc[dd["DV"] == "V", "diam_med"]], bins=25,
-                   color=["#595959", "#ED2939"], label=["D", "V"])
-        ax[2].set(xlabel="median fibre diameter per root (um)", title="Do D and V roots have the same diameters?")
-        ax[2].legend()
-        say(f"\nDiameter check: Spearman(diameter, polarity preference) = {rho:+.2f}; "
-            f"median diam D = {dd.loc[dd['DV']=='D','diam_med'].median():.1f}, V = {dd.loc[dd['DV']=='V','diam_med'].median():.1f} um")
-        say("NOTE: the AF alone ignores the diameter dependence of the real SENN threshold; if D and V roots have "
-            "different diameters, ratios of AF-based thresholds across D/V are only a first approximation.")
-        savefig(fig, "12_diameter_checks.png")
 
     # ---- E. PCA + cross-subject classifier -----------------------------------------------
     say("\n" + "=" * 78 + "\nD. PCA and leave-one-subject-out polarity decoding (polarity NOT in the features)\n" + "=" * 78)
@@ -1698,7 +1236,7 @@ def run(base, workers, reload, no_mixed):
     legend_subs(ax[1], 7)
     heat(ax[2], load, "Loadings", "RdBu_r", -1, 1, annot=True, fmt="{:.2f}")
     ax[2].set_xticks(range(k))
-    savefig(fig, "13_pca.png")
+    savefig(fig, "12_pca.png")
 
     y = feat["is_anode"].values
     groups = feat["sub"].values
@@ -1724,7 +1262,7 @@ def run(base, workers, reload, no_mixed):
         ax[0].legend()
         coefs.plot(kind="barh", ax=ax[1], color="#7c3aed", edgecolor="k")
         ax[1].set_title("What distinguishes anodic from cathodic conditions (logit coef, + = anodic)")
-        savefig(fig, "14_cross_subject_decoding.png")
+        savefig(fig, "13_cross_subject_decoding.png")
 
     # ---- F. wrap-up: Holm + forest -----------------------------------------------------------
     say("\n" + "=" * 78 + "\nHolm correction over the PRIMARY paired tests (sign-flip p)\n" + "=" * 78)
@@ -1745,7 +1283,7 @@ def run(base, workers, reload, no_mixed):
         ax.set_yticklabels([t[:70] for t in t2["test"]], fontsize=7)
         ax.set_xlabel("standardised paired effect dz (mean/SD) with 95% bootstrap CI")
         ax.set_title("Forest plot of all paired tests (red = primary family, Holm-corrected)")
-        savefig(fig, "15_forest_all_tests.png")
+        savefig(fig, "14_forest_all_tests.png")
 
     # ---- G. Threshold Amplitude (80%) by Polarity per Subject + sig brackets ----
     CATH_GRAY = "#64748b"
@@ -1873,7 +1411,7 @@ def run(base, workers, reload, no_mixed):
         frameon=False,
         fontsize=8.5,
     )
-    savefig(fig_tp, "16_threshold_amplitude_by_polarity_subjects.png")
+    savefig(fig_tp, "15_threshold_amplitude_by_polarity_subjects.png")
 
     (OUT_DIR / "gaf_report.txt").write_text("\n".join(REPORT), encoding="utf-8")
     say(f"\nDone. Report: {OUT_DIR/'gaf_report.txt'} | tables: {TAB_DIR} | figures: {FIG_DIR} | dark slides: {FIG_DARK_DIR}")
